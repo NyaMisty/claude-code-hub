@@ -1726,6 +1726,9 @@ export class ProxyResponseHandler {
           const idleTimeoutMs =
             provider.streamingIdleTimeoutMs > 0 ? provider.streamingIdleTimeoutMs : Infinity;
           let idleTimeoutId: NodeJS.Timeout | null = null;
+          // 节流式重置：见主流式路径同名字段注释
+          const IDLE_RESET_THROTTLE_MS = 50;
+          let idleTimerArmedAt = 0;
           const clearIdleTimer = () => {
             if (idleTimeoutId) {
               clearTimeout(idleTimeoutId);
@@ -1734,7 +1737,13 @@ export class ProxyResponseHandler {
           };
           const startIdleTimer = () => {
             if (idleTimeoutMs === Infinity) return;
+            // 节流：距上次 arm 不足阈值则不重建
+            const now = Date.now();
+            if (idleTimeoutId && now - idleTimerArmedAt < IDLE_RESET_THROTTLE_MS) {
+              return;
+            }
             clearIdleTimer();
+            idleTimerArmedAt = now;
             idleTimeoutId = setTimeout(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
               logger.warn("[ResponseHandler] Gemini passthrough streaming idle timeout triggered", {
@@ -2189,9 +2198,23 @@ export class ProxyResponseHandler {
       // ⭐ 静默期 Watchdog：监控流式请求中途卡住（无新数据推送）
       const idleTimeoutMs =
         provider.streamingIdleTimeoutMs > 0 ? provider.streamingIdleTimeoutMs : Infinity;
+      // 节流式重置：连续高频小 chunk（如 token-by-token 流式）时，避免每个 chunk 都
+      // clear+setTimeout 重建 timer 对象。距上次 arm 不足 IDLE_RESET_THROTTLE_MS 时复用
+      // 现有 armed timer，不重建。
+      // 语义影响：静默检测精度损失最多 IDLE_RESET_THROTTLE_MS（远小于 idleTimeoutMs）。
+      // 安全保证：上游静默时 reader.read() 会 hang，但当前 armed timer 仍在倒计时，
+      // 到期仍会正确触发，不受节流影响。
+      const IDLE_RESET_THROTTLE_MS = 50;
+      let idleTimerArmedAt = 0;
       const startIdleTimer = () => {
         if (idleTimeoutMs === Infinity) return; // 禁用时跳过
+        // 节流：距上次 arm 不足阈值则不重建，复用当前 armed timer
+        const now = Date.now();
+        if (idleTimeoutId && now - idleTimerArmedAt < IDLE_RESET_THROTTLE_MS) {
+          return;
+        }
         clearIdleTimer(); // 清除旧的
+        idleTimerArmedAt = now;
         idleTimeoutId = setTimeout(() => {
           logger.warn("ResponseHandler: Streaming idle timeout triggered", {
             taskId,
